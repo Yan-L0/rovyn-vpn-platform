@@ -8,8 +8,8 @@ function useRovynDirectory({query, rQueryParams}, search) {
       const {data} = await af.post('/api/users/rovyn/directory', {query, search}, {signal});
       // Keep the upstream date conversions and validation for all native cells.
       const parsed = W.GetUsersCommand.ResponseSchema.parse(data).response;
-      const owners = new Map(data.response.users.map(row => [row.uuid, row.rovynOwner]));
-      return {...parsed, users: parsed.users.map(row => ({...row, rovynOwner: owners.get(row.uuid)}))};
+      const owners = new Map(data.response.users.map(row => [row.id, row.rovynOwner]));
+      return {...parsed, users: parsed.users.map(row => ({...row, rovynOwner: owners.get(row.id)}))};
     }
   });
 }

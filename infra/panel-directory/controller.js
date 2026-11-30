@@ -31,7 +31,7 @@ Object.defineProperty(jt.prototype, 'rovynDirectory', {
     }
     const result = await this.getUsers(query);
     for (const user of result.response.users) {
-      const owner = directory[user.uuid];
+      const owner = directory[user.id];
       if (owner && owner.username === user.username) {
         user.rovynOwner = {name: owner.name, telegram: owner.telegram, email: owner.email, access: owner.access};
       }
