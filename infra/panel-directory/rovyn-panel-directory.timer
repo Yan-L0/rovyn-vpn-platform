@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep Remnawave owner labels current
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=45s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

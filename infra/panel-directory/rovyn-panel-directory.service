@@ -1,0 +1,13 @@
+[Unit]
+Description=Refresh the private Rovyn panel directory
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/rovyn-panel-directory/sync.sh
+TimeoutStartSec=20
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
