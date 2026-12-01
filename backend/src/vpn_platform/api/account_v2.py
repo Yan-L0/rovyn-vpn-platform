@@ -96,10 +96,15 @@ async def _shared_usage(
     baseline = (subscription.access_policy or {}).get("usage_baseline", {})
     provider_ids = {account.provider_user_id}
     # Revoked credentials retain their share of this period's usage.
-    provider_ids.update(
-        d.provider_user_id for d in await device_rows(db, subscription) if d.provider_user_id
-    )
     total = 0
+    for device in await device_rows(db, subscription):
+        provider_id = device.provider_user_id
+        if not provider_id:
+            continue
+        if device.final_usage_bytes is None:
+            provider_ids.add(provider_id)
+        else:
+            total += max(0, device.final_usage_bytes - baseline.get(provider_id, 0))
     try:
         for provider_id in provider_ids:
             usage = await provider.get_usage(provider_id)

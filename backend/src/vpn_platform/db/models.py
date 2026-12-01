@@ -466,6 +466,9 @@ class PromoActivation(Base):
 
 
 class VpnDevice(Base):
+    final_usage_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    daily_usage_archive: Mapped[dict[str, int] | None] = mapped_column(JSONB)
+
     __tablename__ = "vpn_devices"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)

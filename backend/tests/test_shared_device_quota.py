@@ -129,6 +129,8 @@ async def test_two_device_cycle_through_access_and_public_meter(session, tmp_pat
                 subscription_url=urls["tablet"],
             )
         ),
+        get_usage_history=AsyncMock(return_value=[]),
+        delete_user=AsyncMock(side_effect=counters.pop),
         disable_user=AsyncMock(),
         drop_connections=AsyncMock(),
     )
@@ -208,6 +210,9 @@ async def test_two_device_cycle_through_access_and_public_meter(session, tmp_pat
         provider.get_usage.assert_not_awaited()
         before_revoke = time.time()
         assert (await client.delete(f"device-accounts/{first.id}")).status_code == 204
+        assert first.final_usage_bytes == 3 * gib
+        assert (await client.delete(f"device-accounts/{first.id}")).status_code == 204
+        provider.delete_user.assert_awaited_once_with("phone")
         provider.disable_user.assert_awaited_with("phone")
         provider.drop_connections.assert_awaited_with("phone")
         assert (await meter(*phone)).status_code == 404

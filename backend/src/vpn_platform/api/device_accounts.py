@@ -11,7 +11,12 @@ from sqlalchemy import select
 from vpn_platform.api.dependencies import AuthenticatedUser, DatabaseSession, require_csrf
 from vpn_platform.db.models import Subscription, SubscriptionStatus, VpnAccount, VpnDevice
 from vpn_platform.domain.vpn_provider import ProviderError, ProvisionUser, VPNProvider
-from vpn_platform.services.device_accounts import device_rows, sync_device_access
+from vpn_platform.services.device_accounts import (
+    archive_device,
+    delete_archived_device,
+    device_rows,
+    sync_device_access,
+)
 from vpn_platform.services.transport_policy import wait_for_policy
 
 router = APIRouter(prefix="/api/v2/device-accounts", tags=["device-accounts"])
@@ -195,6 +200,8 @@ async def revoke(
     device = await db.get(VpnDevice, device_id)
     if device is None or device.subscription_id != subscription.id:
         raise HTTPException(404, "Device not found")
+    if device.status == "revoked":
+        return Response(status_code=204)
     device.status = "revoking"
     device.revoked_at = datetime.now(UTC)
     await db.commit()
@@ -218,11 +225,14 @@ async def revoke(
             device.provider_user_id = remote.provider_id
             await db.commit()
             await locked_subscription(db, auth.user.id)
-        await provider.disable_user(device.provider_user_id)
-        await provider.drop_connections(device.provider_user_id)
-        device.status = "revoked"
-        device.revoked_at = datetime.now(UTC)
-        await db.commit()
+        if device.final_usage_bytes is None:
+            await archive_device(provider, device)
+            await db.commit()
+            await locked_subscription(db, auth.user.id)
+            await db.refresh(device)
+        if device.status != "revoked":
+            await delete_archived_device(provider, device)
+            await db.commit()
     except ProviderError as error:
         raise HTTPException(
             502, "Revocation pending; access will not be reissued, retry to finish"

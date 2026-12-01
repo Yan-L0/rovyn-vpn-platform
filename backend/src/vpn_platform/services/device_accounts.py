@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -25,8 +25,12 @@ async def usage_baseline(
             )
         ).all()
     )
-    ids += [d.provider_user_id for d in await device_rows(db, subscription) if d.provider_user_id]
     result = {}
+    for device in await device_rows(db, subscription):
+        if device.provider_user_id and device.final_usage_bytes is not None:
+            result[device.provider_user_id] = device.final_usage_bytes
+        elif device.provider_user_id:
+            ids.append(device.provider_user_id)
     for provider_id in set(ids):
         try:
             result[provider_id] = (await provider.get_usage(provider_id)).used_bytes
@@ -45,6 +49,39 @@ async def device_rows(db: AsyncSession, subscription: Subscription) -> list[VpnD
             )
         ).all()
     )
+
+
+async def archive_device(provider: VPNProvider, device: VpnDevice) -> None:
+    provider_id = device.provider_user_id
+    if not provider_id:
+        raise ProviderError("Device credential has no provider ID")
+    await provider.disable_user(provider_id)
+    await provider.drop_connections(provider_id)
+    total = await provider.get_usage(provider_id)
+    day = device.created_at.date()
+    end = datetime.now(UTC).date()
+    history = {}
+    while day <= end:
+        stop = min(end, day + timedelta(days=27))
+        for point in await provider.get_usage_history(provider_id, day, stop):
+            history[point.usage_date.isoformat()] = point.used_bytes
+        day = stop + timedelta(days=1)
+    device.daily_usage_archive = history
+    device.final_usage_bytes = total.used_bytes
+
+
+async def delete_archived_device(provider: VPNProvider, device: VpnDevice) -> None:
+    if (
+        device.final_usage_bytes is None
+        or device.daily_usage_archive is None
+        or not device.provider_user_id
+    ):
+        raise ProviderError("Device usage must be archived before deletion")
+    try:
+        await provider.delete_user(device.provider_user_id)
+    except RemnawaveNotFound:
+        pass
+    device.status = "revoked"
 
 
 async def sync_device_access(
@@ -72,6 +109,12 @@ async def sync_device_access(
             occupied += 1
         if not device.provider_user_id:
             continue
+        if device.status == "revoking":
+            if device.final_usage_bytes is None:
+                await archive_device(provider, device)
+            else:
+                await delete_archived_device(provider, device)
+            continue
         allowed = (
             device.status in {"active", "limited"}
             and occupied <= subscription.device_limit
@@ -82,10 +125,7 @@ async def sync_device_access(
         if not allowed:
             await provider.disable_user(device.provider_user_id)
             await provider.drop_connections(device.provider_user_id)
-            if device.status == "revoking":
-                device.status = "revoked"
-                device.revoked_at = datetime.now(UTC)
-            elif device.status in {"active", "limited"}:
+            if device.status in {"active", "limited"}:
                 device.status = "limited"
             continue
         remote = await provider.get_subscription_info(device.provider_user_id)
@@ -103,6 +143,7 @@ async def subscription_history(
     start: date,
     end: date,
 ) -> list[UsagePoint]:
+    totals: dict[date, int] = defaultdict(int)
     ids = [parent.provider_user_id]
     if subscription.isolated_devices:
         # Include prior subscription periods after a renewal, without overwriting
@@ -119,7 +160,7 @@ async def subscription_history(
         device_ids = list(
             (
                 await db.scalars(
-                    select(VpnDevice.provider_user_id)
+                    select(VpnDevice)
                     .join(Subscription, VpnDevice.subscription_id == Subscription.id)
                     .where(
                         Subscription.user_id == subscription.user_id,
@@ -128,8 +169,15 @@ async def subscription_history(
                 )
             ).all()
         )
-        ids += [value for value in device_ids if value is not None]
-    totals: dict[date, int] = defaultdict(int)
+        for device in device_ids:
+            if device.daily_usage_archive is None:
+                if device.provider_user_id:
+                    ids.append(device.provider_user_id)
+                continue
+            for key, amount in device.daily_usage_archive.items():
+                day = date.fromisoformat(key)
+                if start <= day <= end:
+                    totals[day] += amount
     for provider_id in set(ids):
         for point in await provider.get_usage_history(provider_id, start, end):
             totals[point.usage_date] += point.used_bytes
