@@ -5,11 +5,12 @@ import logging
 from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from vpn_platform.core.config import Settings
 from vpn_platform.db.models import Subscription, SubscriptionStatus, VpnAccount, VpnDevice
-from vpn_platform.domain.vpn_provider import ProviderError, UsagePoint, VPNProvider
+from vpn_platform.domain.vpn_provider import ProviderError, ProvisionUser, UsagePoint, VPNProvider
 from vpn_platform.providers.remnawave import RemnawaveNotFound
 
 
@@ -84,6 +85,83 @@ async def delete_archived_device(provider: VPNProvider, device: VpnDevice) -> No
     device.status = "revoked"
 
 
+RETRY_MINUTES = (1, 5, 15, 60, 360, 1440)
+
+
+def retry_due(device: VpnDevice) -> bool:
+    return device.revoke_retry_at is None or device.revoke_retry_at.replace(
+        tzinfo=UTC
+    ) <= datetime.now(UTC)
+
+
+async def advance_revocation(
+    provider: VPNProvider, device: VpnDevice, subscription: Subscription
+) -> None:
+    """Perform one durable phase while the caller owns the device row lock."""
+    if device.status != "revoking" or not retry_due(device):
+        return
+    try:
+        if not device.provider_user_id:
+            settings = Settings()
+            remote = await provider.create_user(
+                ProvisionUser(
+                    external_key=f"device:{device.id}",
+                    username=f"dev_{device.id.hex}",
+                    expire_at=subscription.expires_at,
+                    traffic_limit_bytes=0,
+                    device_limit=1,
+                    external_squad_id=settings.REMNAWAVE_DEVICE_EXTERNAL_SQUAD_UUID,
+                    server_group_ids=settings.default_squad_uuids or subscription.server_groups,
+                ),
+                idempotency_key=f"device:{device.id}",
+            )
+            device.provider_user_id = remote.provider_id
+        if device.final_usage_bytes is None:
+            await archive_device(provider, device)
+        else:
+            await delete_archived_device(provider, device)
+    except ProviderError:
+        failures = device.revoke_failures or 0
+        delay = RETRY_MINUTES[min(failures, len(RETRY_MINUTES) - 1)]
+        device.revoke_failures = failures + 1
+        device.revoke_retry_at = datetime.now(UTC) + timedelta(minutes=delay)
+        logging.getLogger(__name__).warning(
+            "Device removal deferred for %s minutes (device %s)", delay, device.id
+        )
+    else:
+        device.revoke_retry_at = None
+        device.revoke_failures = 0
+
+
+async def retry_device_removals(
+    factory: async_sessionmaker[AsyncSession], provider: VPNProvider
+) -> None:
+    async with factory() as db:
+        ids = list(
+            await db.scalars(
+                select(VpnDevice.id)
+                .where(
+                    VpnDevice.status == "revoking",
+                    or_(
+                        VpnDevice.revoke_retry_at.is_(None),
+                        VpnDevice.revoke_retry_at <= datetime.now(UTC),
+                    ),
+                )
+                .order_by(VpnDevice.revoke_retry_at.asc().nullsfirst(), VpnDevice.id)
+                .limit(10)
+            )
+        )
+    for device_id in ids:
+        async with factory() as db:
+            device = await db.get(VpnDevice, device_id, with_for_update={"skip_locked": True})
+            if device is None or device.status != "revoking" or not retry_due(device):
+                continue
+            subscription = await db.get(Subscription, device.subscription_id)
+            if subscription is not None:
+                await advance_revocation(provider, device, subscription)
+                await db.commit()
+
+
 async def sync_device_access(
     db: AsyncSession, provider: VPNProvider, subscription: Subscription
 ) -> None:
@@ -110,10 +188,6 @@ async def sync_device_access(
         if not device.provider_user_id:
             continue
         if device.status == "revoking":
-            if device.final_usage_bytes is None:
-                await archive_device(provider, device)
-            else:
-                await delete_archived_device(provider, device)
             continue
         allowed = (
             device.status in {"active", "limited"}
@@ -189,6 +263,7 @@ async def device_reconcile_loop(
 ) -> None:
     while True:
         try:
+            await retry_device_removals(factory, provider)
             async with factory() as db:
                 ids = list(
                     (

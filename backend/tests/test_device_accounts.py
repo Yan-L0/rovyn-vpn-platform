@@ -104,11 +104,11 @@ async def test_failed_revoke_preserves_terminal_intent(monkeypatch):
     )
     db.get.return_value = device
     provider.disable_user.side_effect = ProviderError("unreachable")
-    with pytest.raises(HTTPException) as result:
-        await api.revoke(device.id, request, db, auth)
-    assert result.value.status_code == 502
+    assert (await api.revoke(device.id, request, db, auth)).status_code == 202
     assert device.status == "revoking"
-    db.commit.assert_awaited_once()
+    assert device.revoke_failures == 1
+    assert device.revoke_retry_at > datetime.now(UTC)
+    assert (await api.revoke(device.id, request, db, auth)).status_code == 202
     provider.disable_user.assert_awaited_once_with("owned")
 
 
@@ -178,3 +178,30 @@ async def test_disable_action_404_does_not_hide_an_active_account(monkeypatch):
             await provider.disable_user("active-device")
     finally:
         await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_removal_retry_interval_caps_and_success_clears_schedule():
+    from vpn_platform.services.device_accounts import advance_revocation
+
+    device = VpnDevice(
+        id=uuid4(),
+        status="revoking",
+        provider_user_id="owned",
+        final_usage_bytes=123,
+        daily_usage_archive={},
+        revoke_failures=0,
+    )
+    provider = SimpleNamespace(delete_user=AsyncMock(side_effect=ProviderError("offline")))
+    subscription = Subscription()
+    for attempt, delay in enumerate((1, 5, 15, 60, 360, 1440, 1440), 1):
+        before = datetime.now(UTC)
+        await advance_revocation(provider, device, subscription)
+        assert before + timedelta(minutes=delay) <= device.revoke_retry_at
+        await advance_revocation(provider, device, subscription)
+        assert provider.delete_user.await_count == attempt
+        device.revoke_retry_at = before
+    provider.delete_user.side_effect = None
+    await advance_revocation(provider, device, subscription)
+    assert device.status == "revoked" and device.revoke_retry_at is None
+    assert device.final_usage_bytes == 123

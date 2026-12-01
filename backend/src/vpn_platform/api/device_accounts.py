@@ -12,8 +12,7 @@ from vpn_platform.api.dependencies import AuthenticatedUser, DatabaseSession, re
 from vpn_platform.db.models import Subscription, SubscriptionStatus, VpnAccount, VpnDevice
 from vpn_platform.domain.vpn_provider import ProviderError, ProvisionUser, VPNProvider
 from vpn_platform.services.device_accounts import (
-    archive_device,
-    delete_archived_device,
+    advance_revocation,
     device_rows,
     sync_device_access,
 )
@@ -197,44 +196,22 @@ async def revoke(
 ) -> Response:
     provider = provider_for(request)
     subscription = await locked_subscription(db, auth.user.id)
-    device = await db.get(VpnDevice, device_id)
+    device = await db.get(VpnDevice, device_id, with_for_update=True)
     if device is None or device.subscription_id != subscription.id:
         raise HTTPException(404, "Device not found")
     if device.status == "revoked":
         return Response(status_code=204)
-    device.status = "revoking"
-    device.revoked_at = datetime.now(UTC)
-    await db.commit()
-    await locked_subscription(db, auth.user.id)
-    try:
-        if not device.provider_user_id:
-            # Resolve a possibly completed remote creation after a lost response.
-            remote = await provider.create_user(
-                ProvisionUser(
-                    external_key=f"device:{device.id}",
-                    username=f"dev_{device.id.hex}",
-                    expire_at=subscription.expires_at,
-                    traffic_limit_bytes=0,
-                    device_limit=1,
-                    external_squad_id=request.app.state.settings.REMNAWAVE_DEVICE_EXTERNAL_SQUAD_UUID,
-                    server_group_ids=request.app.state.settings.default_squad_uuids
-                    or subscription.server_groups,
-                ),
-                idempotency_key=f"device:{device.id}",
-            )
-            device.provider_user_id = remote.provider_id
-            await db.commit()
-            await locked_subscription(db, auth.user.id)
-        if device.final_usage_bytes is None:
-            await archive_device(provider, device)
-            await db.commit()
-            await locked_subscription(db, auth.user.id)
-            await db.refresh(device)
-        if device.status != "revoked":
-            await delete_archived_device(provider, device)
-            await db.commit()
-    except ProviderError as error:
-        raise HTTPException(
-            502, "Revocation pending; access will not be reissued, retry to finish"
-        ) from error
-    return Response(status_code=204)
+    if device.status != "revoking":
+        device.status = "revoking"
+        device.revoked_at = datetime.now(UTC)
+        await db.commit()
+    # Commit the archive before a remote deletion, including on request retries.
+    for _ in range(2):
+        await db.refresh(device, with_for_update=True)
+        await advance_revocation(provider, device, subscription)
+        await db.commit()
+        if device.status == "revoked":
+            return Response(status_code=204)
+        if device.revoke_retry_at is not None:
+            break
+    return Response(status_code=202)

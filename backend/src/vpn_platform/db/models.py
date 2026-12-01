@@ -466,6 +466,8 @@ class PromoActivation(Base):
 
 
 class VpnDevice(Base):
+    revoke_failures: Mapped[int] = mapped_column(Integer, server_default="0")
+    revoke_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     final_usage_bytes: Mapped[int | None] = mapped_column(BigInteger)
     daily_usage_archive: Mapped[dict[str, int] | None] = mapped_column(JSONB)
 
